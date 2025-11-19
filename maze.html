@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Maze Escape — A* Guard (AI Demo) — 2 Player Placement (Fixed)</title>
+<style>
+  html,body{height:100%;margin:0;font-family:Inter,Segoe UI,Arial;background:#111;color:#eee}
+  .wrap{display:flex;gap:18px;padding:18px}
+  canvas{background:#222;border:6px solid #111;image-rendering:pixelated;cursor:crosshair}
+  .ui{max-width:360px}
+  h1{font-size:18px;margin:0 0 8px}
+  p{margin:6px 0;font-size:13px}
+  button{padding:8px 10px;margin:6px 4px;border-radius:6px;border:none;background:#2a9df4;color:#fff;cursor:pointer}
+  .small{font-size:12px;opacity:.9}
+  .stat{background:#0f1720;padding:10px;border-radius:8px;margin:6px 0}
+  .hint{font-size:12px;color:#cbd5e1}
+  .mode{display:flex;gap:6px;flex-wrap:wrap}
+  .active{outline:2px solid #60a5fa}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <canvas id="game" width="600" height="450"></canvas>
+  <div class="ui">
+    <h1>Maze Escape — A* Guard (AI Demo)</h1>
+    <p class="small">Two-player placement mode: <strong>Player A</strong> places the <em>player</em>, <strong>Player B</strong> places the <em>guard</em>. After both placed, click <em>Auto Place Exit</em> to pick a reachable goal, then <em>Start Game</em>.</p>
+    <div class="mode">
+      <button id="placePlayerBtn">Place Player</button>
+      <button id="placeGuardBtn">Place Guard</button>
+      <button id="autoExitBtn">Auto Place Exit</button>
+      <button id="startBtn">Start Game</button>
+      <button id="resetBtn">Reset</button>
+    </div>
+    <div class="stat" id="info">State: Waiting for placements</div>
+    <p class="hint">Click on an open cell in the maze to place. The exit will be placed anywhere reachable from the player (A* verified). Minimum placement distance enforced to avoid immediate capture.</p>
+    <p class="small">Controls during game: Arrow keys to move (Player). Space toggles path visualization. 'R' resets.</p>
+  </div>
+</div>
+<script>
+// Maze Escape — fixed movement & placement issues
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const cols = 20, rows = 15; // grid cells
+const tile = Math.floor(Math.min(canvas.width/cols, canvas.height/rows));
+let showPath = true, showLOS = true;
+let gameOver = false; // when true, game paused
+let gameStarted = false; // becomes true when start button pressed
+let placingMode = null; // 'player' | 'guard' | null
+let rafRunning = false; // avoid multiple RAF loops
+
+function generateMaze(cols, rows){
+  const grid = Array(rows).fill(0).map(()=>Array(cols).fill(1));
+  const stack = [];
+  function inBounds(r,c){return r>0 && r<rows-1 && c>0 && c<cols-1}
+  const startR = 1, startC = 1;
+  grid[startR][startC] = 0;
+  stack.push([startR,startC]);
+  const dirs = [[0,2],[0,-2],[2,0],[-2,0]];
+  while(stack.length){
+    const [r,c] = stack[stack.length-1];
+    for(let i=dirs.length-1;i>0;i--){
+      const j=Math.floor(Math.random()*(i+1));[dirs[i],dirs[j]]=[dirs[j],dirs[i]]
+    }
+    let carved=false;
+    for(const [dr,dc] of dirs){
+      const nr=r+dr, nc=c+dc;
+      if(inBounds(nr,nc) && grid[nr][nc]===1){
+        grid[nr][nc]=0; grid[r+dr/2][c+dc/2]=0; stack.push([nr,nc]); carved=true; break;
+      }
+    }
+    if(!carved) stack.pop();
+  }
+  return grid;
+}
+
+let map = generateMaze(cols, rows);
+function randomFreeCell(){ let r,c; let attempts=0; do{ r=Math.floor(Math.random()*rows); c=Math.floor(Math.random()*cols); attempts++; if(attempts>1000) break;}while(map[r][c]===1); return {r,c}; }
+
+// Entities (may be null until placed)
+let player = null;
+let exit = null;
+let guards = [];
+
+function reset(){
+  map = generateMaze(cols, rows);
+  player = null; exit = null; guards = [];
+  gameOver = false; gameStarted = false; placingMode = null; tick = 0; updateInfo('Waiting for placements');
+}
+
+// draw function
+function draw(){
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  for(let r=0;r<rows;r++)for(let c=0;c<cols;c++){
+    const x=c*tile, y=r*tile;
+    if(map[r][c]===1){ ctx.fillStyle='#0b1220'; ctx.fillRect(x,y,tile,tile);} else { ctx.fillStyle='#151923'; ctx.fillRect(x,y,tile,tile);}    
+  }
+  if(exit){ ctx.fillStyle='#16a34a'; ctx.fillRect(exit.c*tile+4, exit.r*tile+4, tile-8, tile-8); }
+  if(player){ ctx.fillStyle='#3b82f6'; ctx.beginPath(); ctx.arc(player.c*tile+tile/2, player.r*tile+tile/2, tile*0.33,0,Math.PI*2); ctx.fill(); }
+  guards.forEach(g=>{
+    if(showLOS && player){ ctx.lineWidth=1; ctx.setLineDash([6,4]); ctx.strokeStyle = canSee(g, player) ? 'rgba(248,113,113,0.9)' : 'rgba(148,163,184,0.25)'; ctx.beginPath(); ctx.moveTo(g.c*tile+tile/2,g.r*tile+tile/2); ctx.lineTo(player.c*tile+tile/2, player.r*tile+tile/2); ctx.stroke(); ctx.setLineDash([]); }
+    if(showPath && g.path && g.path.length){ ctx.strokeStyle='rgba(250,204,21,0.9)'; ctx.lineWidth=3; ctx.beginPath(); ctx.moveTo(g.c*tile+tile/2, g.r*tile+tile/2); for(const p of g.path){ ctx.lineTo(p.c*tile+tile/2, p.r*tile+tile/2); } ctx.stroke(); }
+    ctx.fillStyle = g.state==='CHASE' ? '#ef4444' : '#f97316'; ctx.beginPath(); ctx.rect(g.c*tile+6, g.r*tile+6, tile-12, tile-12); ctx.fill(); ctx.fillStyle='#fff'; ctx.font='10px monospace'; ctx.fillText(g.state, g.c*tile, g.r*tile-tile*0.05);
+  });
+}
+
+function canSee(agent, target){ if(!agent || !target) return false; const points = bresenham(agent.r, agent.c, target.r, target.c); for(const p of points){ if(map[p.r][p.c]===1) return false; } return true; }
+
+function bresenham(r0,c0,r1,c1){ const pts=[]; let x0=c0, y0=r0, x1=c1, y1=r1; const dx=Math.abs(x1-x0), sx = x0<x1?1:-1; const dy=-Math.abs(y1-y0), sy = y0<y1?1:-1; let err = dx+dy; while(true){ pts.push({r:y0,c:x0}); if(x0===x1 && y0===y1) break; const e2=2*err; if(e2>=dy){ err+=dy; x0+=sx; } if(e2<=dx){ err+=dx; y0+=sy; } } return pts; }
+
+
+function astar(start, goal){
+  const key=(p)=>p.r+','+p.c;
+  const inBounds = (r,c)=> r>=0 && r<rows && c>=0 && c<cols;
+  const neighbors = (p)=>{ const out=[]; const del=[[1,0],[-1,0],[0,1],[0,-1]]; for(const [dr,dc] of del){ const nr=p.r+dr, nc=p.c+dc; if(inBounds(nr,nc) && map[nr][nc]===0) out.push({r:nr,c:nc}); } return out; }
+  const h=(a,b)=>Math.abs(a.r-b.r)+Math.abs(a.c-b.c);
+  const open = new MinHeap((a,b)=>a.f-b.f);
+  const came = {};
+  const gscore = {}; gscore[key(start)]=0;
+  open.push({pos:start, f:h(start,goal)});
+  const closed = new Set();
+  while(open.size()){ const node = open.pop(); if(!node) break; const cur = node.pos; const ck=key(cur);
+    if(cur.r===goal.r && cur.c===goal.c){ const path=[]; let curk=ck; while(came[curk]){ path.push(stringToPos(curk)); curk=came[curk]; } path.reverse(); return path; }
+    if(closed.has(ck)) continue;
+    closed.add(ck);
+    for(const nb of neighbors(cur)){
+      const nk = key(nb);
+      if(closed.has(nk)) continue;
+      const tentative = gscore[ck] + 1;
+      if(tentative < (gscore[nk] ?? Infinity)){
+        came[nk]=ck; gscore[nk]=tentative; const f = tentative + h(nb,goal);
+        open.push({pos:nb,f});
+      }
+    }
+  }
+  return [];
+}
+function stringToPos(s){ const [r,c]=s.split(',').map(Number); return {r,c}; }
+class MinHeap{ constructor(cmp){ this.data=[]; this.cmp=cmp ?? ((a,b)=>a-b);} size(){return this.data.length} push(v){ this.data.push(v); this._siftUp(this.data.length-1);} pop(){ if(this.data.length===0) return null; const top=this.data[0]; const last=this.data.pop(); if(this.data.length){ this.data[0]=last; this._siftDown(0);} return top; } _siftUp(i){ while(i>0){ const p=Math.floor((i-1)/2); if(this.cmp(this.data[i], this.data[p])<0){ [this.data[i],this.data[p]]=[this.data[p],this.data[i]]; i=p;} else break; }} _siftDown(i){ const n=this.data.length; while(true){ let left=2*i+1; let right=left+1; let smallest=i; if(left<n && this.cmp(this.data[left], this.data[smallest])<0) smallest=left; if(right<n && this.cmp(this.data[right], this.data[smallest])<0) smallest=right; if(smallest!==i){ [this.data[i],this.data[smallest]]=[this.data[smallest],this.data[i]]; i=smallest;} else break; } }}
+
+// guard FSM (only runs after gameStarted)
+function guardTick(g){ if(gameOver || !gameStarted) return; if(!player) return; if(canSee(g, player)){ g.state='CHASE'; g.lastSeen = {r:player.r,c:player.c}; g.searchTimer=0; }
+  if(g.state==='CHASE'){
+    g.path = astar({r:g.r,c:g.c}, {r:player.r,c:player.c});
+    if(g.path.length>0){ const step = g.path.shift(); g.r=step.r; g.c=step.c; }
+    if(!canSee(g, player)){
+      g.state='SEARCH'; g.searchTimer=30; g.path = astar({r:g.r,c:g.c}, g.lastSeen || {r:g.r,c:g.c});
+    }
+  } else if(g.state==='SEARCH'){
+    if(!g.path || g.path.length===0) g.path = astar({r:g.r,c:g.c}, g.lastSeen || {r:g.r,c:g.c});
+    if(g.path.length>0){ const step = g.path.shift(); g.r=step.r; g.c=step.c; }
+    g.searchTimer--; if(canSee(g, player)) g.state='CHASE'; if(g.searchTimer<=0){ g.state='PATROL'; g.path=[]; }
+  } else {
+    // PATROL: guard moves more slowly to balance the game
+    const pt = g.patrol[g.patrolIdx]; if(g.r===pt.r && g.c===pt.c) g.patrolIdx = (g.patrolIdx+1)%g.patrol.length; if(!g.path || g.path.length===0) g.path = astar({r:g.r,c:g.c}, pt);
+    // move only every 8 ticks to slow guard relative to player
+    if(tick % 8 === 0 && g.path && g.path.length>0){ const step = g.path.shift(); g.r=step.r; g.c=step.c; }
+    if(canSee(g, player)){ g.state='CHASE'; g.lastSeen={r:player.r,c:player.c}; }
+  }
+}
+
+// Game loop
+let tick=0; function update(){ if(!gameOver && gameStarted && tick%6===0){ guards.forEach(g=>guardTick(g)); } tick++; if(player && guards.length){ for(const g of guards){ if(g.r===player.r && g.c===player.c){ updateInfo('Caught! GAME OVER'); gameOver=true; draw(); return; } } }
+  if(player && exit && player.r===exit.r && player.c===exit.c){ updateInfo('You reached the exit! YOU WIN'); gameOver=true; draw(); return; }
+  draw(); if(!rafRunning){ rafRunning=true; requestAnimationFrame(update); } else { requestAnimationFrame(update); } }
+
+function updateInfo(text){ document.getElementById('info').innerHTML = 'State: '+text; }
+
+// keyboard input (only after start)
+window.addEventListener('keydown', (e)=>{ // prevent scroll on arrow keys
+  if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
+  if(!gameStarted || gameOver) return; const key=e.key; if(key==='ArrowUp'||key==='w') tryMove(player.r-1, player.c); if(key==='ArrowDown'||key==='s') tryMove(player.r+1, player.c); if(key==='ArrowLeft'||key==='a') tryMove(player.r, player.c-1); if(key==='ArrowRight'||key==='d') tryMove(player.r, player.c+1); if(key===' '){ showPath=!showPath; } if(key==='r'||key==='R'){ reset(); }
+});
+
+function tryMove(r,c){ if(!player) return; if(r<0||r>=rows||c<0||c>=cols) return; if(map[r][c]===1) return; player.r=r; player.c=c; updateInfo('Player moved'); }
+
+// mouse click placement
+canvas.addEventListener('click', (e)=>{
+  const rect = canvas.getBoundingClientRect(); const x = e.clientX - rect.left; const y = e.clientY - rect.top; const c = Math.floor(x / tile); const r = Math.floor(y / tile);
+  if(r<0||r>=rows||c<0||c>=cols) return; if(map[r][c]===1) return; // can't place on wall
+  // ensure minimum distance (manhattan) between player and guard at placement
+  const minDist = 4;
+  if(placingMode==='player'){
+    // if guard exists, ensure distance
+    if(guards.length && Math.abs(guards[0].r-r)+Math.abs(guards[0].c-c) < minDist){ updateInfo('Place player farther from guard (min dist '+minDist+')'); return; }
+    player={r,c}; placingMode=null; document.getElementById('placePlayerBtn').classList.remove('active'); updateInfo('Player placed at '+r+','+c);
+  }
+  else if(placingMode==='guard'){
+    if(player && Math.abs(player.r-r)+Math.abs(player.c-c) < minDist){ updateInfo('Place guard farther from player (min dist '+minDist+')'); return; }
+    guards = [{r,c, state:'PATROL', patrol:[randomFreeCell(), randomFreeCell()], patrolIdx:0, lastSeen:null, searchTimer:0, path:[]}]; placingMode=null; document.getElementById('placeGuardBtn').classList.remove('active'); updateInfo('Guard placed at '+r+','+c);
+  }
+});
+
+// auto-place exit anywhere reachable from player
+function autoPlaceExit(){ if(!player){ updateInfo('Place player first'); return; }
+  const frees=[]; for(let r=0;r<rows;r++){ for(let c=0;c<cols;c++){ if(map[r][c]===0) frees.push({r,c}); } }
+  for(let i=frees.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [frees[i],frees[j]]=[frees[j],frees[i]]; }
+  for(const e of frees){ if(player && e.r===player.r && e.c===player.c) continue; if(guards.length && guards.some(g=>g.r===e.r && g.c===e.c)) continue; const path = astar({r:player.r,c:player.c}, e); if(path && path.length>0){ exit=e; updateInfo('Exit placed at '+e.r+','+e.c); return; } }
+  for(const e of frees){ if(player && e.r===player.r && e.c===player.c) continue; exit=e; updateInfo('Exit placed (fallback) at '+e.r+','+e.c); return; }
+}
+
+// UI buttons
+const placePlayerBtn = document.getElementById('placePlayerBtn');
+const placeGuardBtn = document.getElementById('placeGuardBtn');
+placePlayerBtn.addEventListener('click', ()=>{ placingMode='player'; updateInfo('Click an open cell to place PLAYER'); placePlayerBtn.classList.add('active'); placeGuardBtn.classList.remove('active'); });
+placeGuardBtn.addEventListener('click', ()=>{ placingMode='guard'; updateInfo('Click an open cell to place GUARD'); placeGuardBtn.classList.add('active'); placePlayerBtn.classList.remove('active'); });
+document.getElementById('autoExitBtn').addEventListener('click', ()=>{ autoPlaceExit(); });
+document.getElementById('startBtn').addEventListener('click', ()=>{ if(!player){ updateInfo('Place player first'); return; } if(guards.length===0){ updateInfo('Place guard first'); return; } if(!exit){ updateInfo('Place exit (auto) first'); return; } gameStarted=true; gameOver=false; placingMode=null; placeGuardBtn.classList.remove('active'); placePlayerBtn.classList.remove('active'); updateInfo('Game started — move with arrows'); });
+document.getElementById('resetBtn').addEventListener('click', ()=>{ reset(); });
+
+// start loop
+updateInfo('Waiting for placements'); if(!rafRunning){ rafRunning=true; requestAnimationFrame(update); }
+</script>
+</body>
+</html>
